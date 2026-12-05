@@ -4,6 +4,7 @@ import { getCommandRepository } from "../../repository/commandRepository";
 import { logger } from "../../app";
 import { Pharmacy } from "../../entities/Pharmacy.entity";
 import { PharmacyState } from "../../enums/PharmacyState.enum";
+import { PharmacyCustomerType } from "../../enums/PharmacyCustomerType";
 import { COMMAND_STATUS } from "../../enums/CommandStatus";
 import { supabase } from "../../app";
 import { AuthService } from "../auth/AuthService";
@@ -132,10 +133,25 @@ export class PharmacyService {
   }
 
   // Create a new pharmacy with user account
-  static async createPharmacy(data: any) {
+  static async createPharmacy(input: any) {
     const pharmacyRepo = getPharmacyRepository();
 
     try {
+      // Champs obligatoires : nom de la pharmacie, nom du gérant, téléphone du
+      // gérant (+ mot de passe). Tout le reste est facultatif.
+      const data = PharmacyService.normalizeCreateInput(input);
+      const missing = [
+        !data.name && "nom de la pharmacie",
+        !data.managerName && "nom du gérant",
+        !data.managerPhone && "téléphone du gérant",
+        !data.password && "mot de passe",
+      ].filter(Boolean);
+      if (missing.length) {
+        throw new Error(
+          `MissingRequiredFields: Champs obligatoires manquants : ${missing.join(", ")}.`,
+        );
+      }
+
       // 1. Vérifier si une pharmacie avec le même téléphone existe déjà
       const existingPharmacy = await pharmacyRepo.findOne({
         where: { phone: data.phone },
@@ -223,6 +239,37 @@ export class PharmacyService {
       logger.error("Erreur lors de l'enregistrement de la pharmacie:", error);
       throw error;
     }
+  }
+
+  /** Code unique de pharmacie, même format que le portail (PHAR-xxxx-xxxxx). */
+  static generatePharmacyCode(): string {
+    const timestamp = Date.now().toString(36);
+    const random = Math.random().toString(36).substring(2, 7);
+    return `PHAR-${timestamp}-${random}`.toUpperCase();
+  }
+
+  /**
+   * Nettoie les données de création :
+   * - le téléphone de connexion (`phone`) reprend celui du gérant s'il est absent ;
+   * - code vide => code généré ;
+   * - adresse vide => "" (colonne NOT NULL) ;
+   * - type / statut par défaut : PHARMACIE / ACTIVE.
+   */
+  static normalizeCreateInput(input: any) {
+    const str = (v: any) => (v === undefined || v === null ? "" : String(v).trim());
+    const managerPhone = str(input?.managerPhone);
+    return {
+      ...input,
+      name: str(input?.name),
+      managerName: str(input?.managerName),
+      managerPhone,
+      phone: str(input?.phone) || managerPhone,
+      code: str(input?.code) || PharmacyService.generatePharmacyCode(),
+      address: str(input?.address),
+      city: str(input?.city) || null,
+      customerType: input?.customerType || PharmacyCustomerType.PHARMACY,
+      state: input?.state || PharmacyState.ACTIVE,
+    };
   }
 
   // Update pharmacy user password
@@ -321,16 +368,33 @@ export class PharmacyService {
       if (!existingPharmacy) {
         throw new Error("PharmacyNotFound: Pharmacie introuvable.");
       }
-      await repository.update(id, pharmacyData);
+      // Nettoyage : un code vide ne doit pas écraser le code existant (colonne
+      // unique), l'adresse reste "" (NOT NULL), le téléphone de connexion
+      // reprend celui du gérant s'il est vide.
+      const str = (v: any) => (v === undefined || v === null ? "" : String(v).trim());
+      const data: Partial<Pharmacy> = { ...pharmacyData };
+      if ("code" in data && !str(data.code)) delete data.code;
+      if ("address" in data) data.address = str(data.address);
+      if ("phone" in data || "managerPhone" in data) {
+        const loginPhone = str(data.phone) || str(data.managerPhone);
+        if (loginPhone) data.phone = loginPhone;
+        else delete data.phone;
+      }
+
+      await repository.update(id, data);
 
       // Garantit que le compte d'auth lié possède bien le rôle "PHARMACY"
       // (corrige au passage les comptes créés avant l'ajout du rôle à la création).
       await this.ensurePharmacyRole(existingPharmacy.userId as string);
 
-      await authService.update(queryRunner, {
-        phone: pharmacyData.phone!,
-        userId: existingPharmacy.userId as string,
-      });
+      // On ne touche l'identifiant de connexion que si un téléphone est fourni
+      // (évite un email "undefined@…" quand le champ est absent).
+      if (data.phone && existingPharmacy.userId) {
+        await authService.update(queryRunner, {
+          phone: data.phone,
+          userId: existingPharmacy.userId as string,
+        });
+      }
 
       return await this.getPharmacyById(id);
     } catch (error) {
